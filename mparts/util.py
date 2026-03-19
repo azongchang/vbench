@@ -17,26 +17,14 @@ class Progress(object):
         else:
             print >> sys.stderr, "%s... FAILED (%s)" % (self.__msg, value)
 
-# using CM's micro benchmark's snippets to support
-# all different kinds of filesystem
-HOWTO_MKFS = {
-    "ext2":"-F",
-    "ext3":"-F",
-    "ext4":"-F",
-    "ext4_no_jnl":"-F",
-    "ext4_sep_jnl":"-F",
-    "xfs":"-f",
-    "btrfs":"-f",
-    "jfs":"-q",
-    "reiserfs":"-q",
-}
+SUPPORTED_SSRFS_MKFS_TYPES = ("ext4_no_jnl", "f2fs")
 
-LOOPDEV     = "/dev/loop2"
-NVMEDEV     = "/dev/nvme0n1p1"
-SSDDEV      = "/dev/sdc1"
-HDDDEV      = "/dev/sdd1"
+LOOPDEV     = os.environ.get("SSRFS_LOOP_DEV", "/dev/loop2")
+NVMEDEV     = os.environ.get("SSRFS_NVME_DEV", "/dev/nvme0n1p1")
+SSDDEV      = os.environ.get("SSRFS_SSD_DEV", "/dev/sdc1")
+HDDDEV      = os.environ.get("SSRFS_HDD_DEV", "/dev/sdd1")
 JNLMED      = "/dev/sdx"
-DISK_SIZE   = "32G"
+DISK_SIZE   = os.environ.get("SSRFS_DISK_SIZE", "32G")
 
 MEDIUM = {
     "ssd": SSDDEV,
@@ -44,10 +32,57 @@ MEDIUM = {
     "nvme":NVMEDEV,
 }
 
+ENV_MEDIUM = {
+    "ssd": "SSRFS_SSD_DEV",
+    "hdd": "SSRFS_HDD_DEV",
+    "nvme": "SSRFS_NVME_DEV",
+}
+
 CURRPATH = os.path.abspath(".")
 TMPPATH = os.path.join(CURRPATH, ".tmp")
 DISKPATH = os.path.join(TMPPATH, "disk.img")
 MOSPATH = "/tmp/mosbench"
+
+def _repoRoot():
+    modulePath = os.path.dirname(os.path.abspath(__file__))
+    return os.path.abspath(os.path.join(modulePath, "..", "..", ".."))
+
+def _mkfsScriptPath():
+    overridePath = os.environ.get("SSRFS_MKFS_SCRIPT")
+    if overridePath:
+        return overridePath
+
+    rootPath = os.environ.get("SSRFS_ROOT_DIR")
+    if not rootPath:
+        rootPath = _repoRoot()
+    return os.path.join(rootPath, "utils", "scripts", "mkfs.sh")
+
+def _shellJoin(argv):
+    import pipes
+    return " ".join([pipes.quote(str(arg)) for arg in argv])
+
+def _normalizeMedium(medium):
+    if medium is None:
+        return None
+    return str(medium).strip().lower()
+
+def _resolveMediumDevice(medium):
+    mediumType = _normalizeMedium(medium)
+    if mediumType == "tmpfs":
+        return medium
+
+    envMediumKey = ENV_MEDIUM.get(mediumType)
+    if envMediumKey:
+        envMediumPath = os.environ.get(envMediumKey)
+        if envMediumPath:
+            return envMediumPath
+
+    envDevPath = os.environ.get("SSRFS_DEV_PATH")
+    envDevType = _normalizeMedium(os.environ.get("SSRFS_DEV_TYPE"))
+    if envDevPath and (not envDevType or envDevType == mediumType):
+        return envDevPath
+
+    return MEDIUM.get(mediumType)
 
 def __execCmd(cmd):
     import subprocess
@@ -67,7 +102,7 @@ def _createDisk(target):
     __execCmd("dd if=/dev/zero of=%s bs=1G "
             "count=1024000" % (target))
 
-def _mount_tmpfs(fsType, mnt_path):
+def _mount_tmpfs(fsType, mnt_path, testPath):
     maybeMakedirs(mnt_path)
     p = __execCmd("sudo mount -t tmpfs -o mode=0777,size="
             "%s none %s" % (DISK_SIZE, mnt_path))
@@ -76,60 +111,62 @@ def _mount_tmpfs(fsType, mnt_path):
     _createDisk(DISKPATH)
     if _attachLoopdev(LOOPDEV, DISKPATH) is False:
         raise ValueError("unable to attach loopdevice")
-    p = _createfsType(fsType, LOOPDEV)
+    p = _createfsType(fsType, LOOPDEV, testPath)
     if p.returncode is not 0:
         raise ValueError("mkfs failed")
 
 def _umountDisk(target):
     __execCmd("sudo umount %s" % target)
 
-def _createfsType(fsType, medium):
-    if "jnl" in fsType:
-        return __execCmd("sudo mkfs.ext4 " +
-                HOWTO_MKFS.get(fsType, "") +
-                " " + medium)
-    return __execCmd("sudo mkfs." + fsType
-		+ " " + HOWTO_MKFS.get(fsType, "")
-		+ " " + medium)
+def _createfsType(fsType, medium, mountPath = None):
+    if fsType not in SUPPORTED_SSRFS_MKFS_TYPES:
+        raise ValueError("unsupported fs type for utils/scripts/mkfs.sh: %s "
+            "(supported: %s)" %
+            (fsType, ", ".join(SUPPORTED_SSRFS_MKFS_TYPES)))
+
+    mkfsScript = _mkfsScriptPath()
+    if not os.path.isfile(mkfsScript):
+        raise ValueError("mkfs helper script not found: %s" % mkfsScript)
+
+    mkfsCmd = ["bash", mkfsScript, fsType, "--dev-path", medium]
+    if mountPath:
+        mkfsCmd.extend(["--mount-point", mountPath])
+    return __execCmd(_shellJoin(mkfsCmd))
 
 def _initalizePhysicalDisk(fsType, medium, noCPUs, testPath):
-    medium = MEDIUM.get(medium)
-    p = _createfsType(fsType, medium)
+    resolvedMedium = _resolveMediumDevice(medium)
+    if not resolvedMedium:
+        raise ValueError("unknown medium: %s" % medium)
+    p = _createfsType(fsType, resolvedMedium, testPath)
     if p.returncode is not 0:
         raise ValueError("mkfs failed")
-    _createDirectoryEnv(noCPUs, medium, fsType, testPath)
+    _createDirectoryEnv(noCPUs, resolvedMedium, fsType, testPath)
 
 def initializeDisk(fsType, medium, noCPUs):
     # in case, if it was killed
     deinitializeDisk(fsType, medium)
     testPath = os.path.join(MOSPATH, fsType)
 
-    if medium is not "tmpfs":
+    if _normalizeMedium(medium) != "tmpfs":
         return _initalizePhysicalDisk(fsType, medium,
                                     noCPUs, testPath)
 
-    _mount_tmpfs(fsType, TMPPATH)
+    _mount_tmpfs(fsType, TMPPATH, testPath)
     _createDirectoryEnv(noCPUs, LOOPDEV, fsType, testPath)
 
 def _createDirectoryEnv(noCPUs, medium, fsType, testPath):
     __execCmd("sudo mkdir -p %s" % (testPath))
-    if "jnl" in fsType:
-        dev = LOOPDEV
-        if "tmpfs" not in medium:
-            dev = medium
-        p = __execCmd("sudo tune2fs -O ^has_journal %s" %
-                dev)
-        if p.returncode is not 0:
-            raise ValueError("no journal mode for ext4 failed")
+    if fsType == "ext4_no_jnl":
         p = __execCmd("sudo mount -t %s %s %s" %
                 ("ext4", medium, testPath))
-        if p.returncode is not 0:
-            raise ValueError("mounting failed")
-    else:
+    elif fsType == "f2fs":
         p = __execCmd("sudo mount -t %s %s %s" %
             (fsType, medium, testPath))
-        if p.returncode is not 0:
-            raise ValueError("mounting failed")
+    else:
+        raise ValueError("unsupported fs type for vbench setup: %s" % fsType)
+
+    if p.returncode is not 0:
+        raise ValueError("mounting failed")
 
     # need to own the directory!
     __execCmd("sudo chown %s:%s %s/ -R" %
