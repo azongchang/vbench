@@ -19,7 +19,12 @@ class Progress(object):
 
 SUPPORTED_SSRFS_MKFS_TYPES = ("ext4_no_jnl", "f2fs")
 
-LOOPDEV     = os.environ.get("SSRFS_LOOP_DEV", "/dev/loop2")
+# Prefer the env.sh-managed memory disk when SSRFS_DEV_TYPE=mem.
+_env_dev_type = os.environ.get("SSRFS_DEV_TYPE", "").strip().lower()
+_env_dev_path = os.environ.get("SSRFS_DEV_PATH", "")
+
+LOOPDEV     = (_env_dev_path if _env_dev_type == "mem" and _env_dev_path
+               else os.environ.get("SSRFS_LOOP_DEV", "/dev/loop2"))
 NVMEDEV     = os.environ.get("SSRFS_NVME_DEV", "/dev/nvme0n1p1")
 SSDDEV      = os.environ.get("SSRFS_SSD_DEV", "/dev/sdc1")
 HDDDEV      = os.environ.get("SSRFS_HDD_DEV", "/dev/sdd1")
@@ -30,12 +35,14 @@ MEDIUM = {
     "ssd": SSDDEV,
     "hdd": HDDDEV,
     "nvme":NVMEDEV,
+    "mem": LOOPDEV,
 }
 
 ENV_MEDIUM = {
     "ssd": "SSRFS_SSD_DEV",
     "hdd": "SSRFS_HDD_DEV",
     "nvme": "SSRFS_NVME_DEV",
+    "mem": "SSRFS_DEV_PATH",
 }
 
 CURRPATH = os.path.abspath(".")
@@ -68,7 +75,11 @@ def _normalizeMedium(medium):
 
 def _resolveMediumDevice(medium):
     mediumType = _normalizeMedium(medium)
-    if mediumType == "tmpfs":
+    if mediumType in ("tmpfs", "mem"):
+        # Use the env-provided loop device (mem) or fall back to tmpfs path
+        envDevPath = os.environ.get("SSRFS_DEV_PATH")
+        if envDevPath and os.path.exists(envDevPath):
+            return envDevPath
         return medium
 
     envMediumKey = ENV_MEDIUM.get(mediumType)
@@ -95,6 +106,16 @@ def _attachLoopdev(loopdev, target):
     return __execCmd("sudo losetup %s %s" %
             (loopdev, target)).returncode == 0
 
+def _attachLoopdevFind(target):
+    """Attach target to a free loop device; returns the device path."""
+    import subprocess
+    try:
+        out = subprocess.check_output(
+            ["sudo", "losetup", "--find", "--show", target])
+        return out.strip()
+    except subprocess.CalledProcessError:
+        return None
+
 def _detachLoopdev(loopdev = LOOPDEV):
     return __execCmd("sudo losetup -d %s" % (loopdev))
 
@@ -103,16 +124,26 @@ def _createDisk(target):
             "count=1024000" % (target))
 
 def _mount_tmpfs(fsType, mnt_path, testPath):
+    # If env.sh already set up a memory disk, reuse it.
+    env_dev_type = os.environ.get("SSRFS_DEV_TYPE", "").strip().lower()
+    env_dev_path = os.environ.get("SSRFS_DEV_PATH", "")
+    if env_dev_type == "mem" and env_dev_path and os.path.exists(env_dev_path):
+        p = _createfsType(fsType, env_dev_path, testPath)
+        if p.returncode != 0:
+            raise ValueError("mkfs failed")
+        return env_dev_path
+
     maybeMakedirs(mnt_path)
     p = __execCmd("sudo mount -t tmpfs -o mode=0777,size="
             "%s none %s" % (DISK_SIZE, mnt_path))
-    if p.returncode is not 0:
+    if p.returncode != 0:
         raise ValueError("unable to mount")
     _createDisk(DISKPATH)
-    if _attachLoopdev(LOOPDEV, DISKPATH) is False:
+    loopdev = _attachLoopdevFind(DISKPATH)
+    if not loopdev:
         raise ValueError("unable to attach loopdevice")
-    p = _createfsType(fsType, LOOPDEV, testPath)
-    if p.returncode is not 0:
+    p = _createfsType(fsType, loopdev, testPath)
+    if p.returncode != 0:
         raise ValueError("mkfs failed")
 
 def _umountDisk(target):
@@ -147,12 +178,14 @@ def initializeDisk(fsType, medium, noCPUs):
     deinitializeDisk(fsType, medium)
     testPath = os.path.join(MOSPATH, fsType)
 
-    if _normalizeMedium(medium) != "tmpfs":
+    if _normalizeMedium(medium) not in ("tmpfs", "mem"):
         return _initalizePhysicalDisk(fsType, medium,
                                     noCPUs, testPath)
 
-    _mount_tmpfs(fsType, TMPPATH, testPath)
-    _createDirectoryEnv(noCPUs, LOOPDEV, fsType, testPath)
+    loopdev = _mount_tmpfs(fsType, TMPPATH, testPath)
+    if not loopdev:
+        loopdev = LOOPDEV
+    _createDirectoryEnv(noCPUs, loopdev, fsType, testPath)
 
 def _createDirectoryEnv(noCPUs, medium, fsType, testPath):
     __execCmd("sudo mkdir -p %s" % (testPath))
@@ -170,37 +203,39 @@ def _createDirectoryEnv(noCPUs, medium, fsType, testPath):
 
     # need to own the directory!
     __execCmd("sudo chown %s:%s %s/ -R" %
-	(os.getuid(), os.getgid(), testPath))
+        (os.getuid(), os.getgid(), testPath))
     # copying what mkmounts does
     for i in range(noCPUs+1):
-	maybeMakedirs(os.path.join(testPath, str(i)))
+        maybeMakedirs(os.path.join(testPath, str(i)))
     maybeMakedirs(os.path.join(testPath, "spool"))
     baseSpoolDir = os.path.join(testPath, "spool", "input")
     maybeMakedirs(baseSpoolDir)
     for i in range(0, 10):
-	maybeMakedirs(os.path.join(baseSpoolDir, str(i)))
+        maybeMakedirs(os.path.join(baseSpoolDir, str(i)))
     for i in range(ord('a'), ord('z') + 1):
-	maybeMakedirs(os.path.join(baseSpoolDir, chr(i)))
-	maybeMakedirs(os.path.join(baseSpoolDir, chr(i).title()))
+        maybeMakedirs(os.path.join(baseSpoolDir, chr(i)))
+        maybeMakedirs(os.path.join(baseSpoolDir, chr(i).title()))
 
 def deinitializeDisk(fsType, medium):
     testPath = os.path.join(MOSPATH, fsType)
     if os.path.exists(testPath):
-	    _umountDisk(testPath)
-    p = _detachLoopdev()
+            _umountDisk(testPath)
+    # Only detach loop device if we created it ourselves (not env.sh).
+    if os.environ.get("SSRFS_DEV_TYPE", "").strip().lower() != "mem":
+        p = _detachLoopdev()
     if os.path.exists(testPath):
-		_deleteDirectory(testPath)
+                _deleteDirectory(testPath)
     if os.path.exists(TMPPATH):
         _umountDisk(TMPPATH)
-	_deleteDirectory(TMPPATH)
+        _deleteDirectory(TMPPATH)
 
 def _deleteDirectory(p):
     """ deleting a directory with everything """
     for root, dirs, files in os.walk(p, topdown = False):
-	for name in files:
-	    deleteFile(os.path.join(root, name))
-	for name in dirs:
-	    os.rmdir(os.path.join(root, name))
+        for name in files:
+            deleteFile(os.path.join(root, name))
+        for name in dirs:
+            os.rmdir(os.path.join(root, name))
 
 def deleteFile(p):
     """delete a file"""
@@ -212,7 +247,7 @@ def maybeMakedirs(p):
 
     try:
         os.makedirs(p)
-    except EnvironmentError, e:
+    except EnvironmentError as e:
         if e.errno != errno.EEXIST:
             raise
 
@@ -293,5 +328,5 @@ class Async(threading.Thread):
 
         self.join()
         if self.__exc:
-            raise self.__exc[0], self.__exc[1], self.__exc[2]
+            raise self.__exc[1].with_traceback(self.__exc[2])
         return self.__result
